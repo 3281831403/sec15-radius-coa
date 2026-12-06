@@ -14,10 +14,10 @@ SESSION_KEYS = ("nas_ip", "user", "framed_ip", "state")
 MAX_ATTRS = 8
 MAX_PROXY = 4
 PACKET_KEYS = ("code", "identifier", "authenticator", "attributes")
-HEX32 = re.compile(r"^[0-9a-f]{30,32}$")
-PLAIN = re.compile(r"^[\x20-\x7e]{1,64}$")
+HEX32 = re.compile(r"^[0-9a-f]{32}\Z")
+PLAIN = re.compile(r"^[\x20-\x7e]{1,64}\Z")
 CAUSES = {
-    "session_unknown": 503,
+    "session_unknown": 401,
     "nas_mismatch": 401,
     "user_mismatch": 401,
     "session_inactive": 503,
@@ -87,9 +87,9 @@ def parse_request(packet):
     """Validate the CoA packet envelope and normalize every attribute."""
     _mapping(packet, PACKET_KEYS)
     code = packet["code"]
-    if code not in CODES:
+    if not isinstance(code, int) or isinstance(code, bool) or code not in CODES:
         _fail()
-    identifier = _int(packet["identifier"], 0, 256)
+    identifier = _int(packet["identifier"], 0, 255)
     authenticator = _text(packet["authenticator"], HEX32)
     raw = _items(packet["attributes"], 1, MAX_ATTRS)
     attributes = []
@@ -99,15 +99,17 @@ def parse_request(packet):
     for item in raw:
         _mapping(item, ("type", "value"))
         kind = item["type"]
-        if kind not in ATTRS:
+        if not isinstance(kind, int) or isinstance(kind, bool) or kind not in ATTRS:
             _fail()
         text = _ipv4(item["value"]) if kind in (4, 8) else _text(item["value"], PLAIN)
         if kind == 33:
-            if len(proxy) >= MAX_PROXY * 2:
+            if len(proxy) >= MAX_PROXY:
                 _fail()
             proxy.append(text)
             attributes.append({"type": 33, "value": text})
             continue
+        if kind in seen:
+            _fail()
         seen.append(kind)
         values[kind] = text
         attributes.append({"type": kind, "value": text})
@@ -145,12 +147,17 @@ def validate_request(parsed):
         return parsed
     request = parsed["request"]
     values = request["values"]
+    if 44 not in values:
+        return _rejected("validate", "session_missing")
     if request["code"] == 43:
-        if 44 not in values:
-            return _rejected("validate", "session_missing")
+        # A session change (CoA) must carry the new assigned address (type 8).
+        if 8 not in values:
+            return _rejected("validate", "change_missing")
     else:
-        if 44 not in values:
-            return _rejected("validate", "session_missing")
+        # A disconnect must carry the session and must not carry an assigned
+        # address change (type 8).
+        if 8 in values:
+            return _rejected("validate", "change_not_allowed")
     return {
         "state": "validated",
         "stage": "validate",
@@ -215,7 +222,7 @@ def enforce_change(matched):
             return _carry(matched, "denied", "no_change")
         change = {"framed_ip": target, "state": "active"}
     else:
-        change = {"framed_ip": session["framed_ip"], "state": "active"}
+        change = {"framed_ip": session["framed_ip"], "state": "closed"}
     after = {
         "nas_ip": session["nas_ip"],
         "user": session["user"],
@@ -237,7 +244,7 @@ def build_reply(state):
     proxy = request["proxy"]
     allowed = state["state"] == "enforced"
     reply_code = ACK[code] if allowed else NAK[code]
-    attributes = [{"type": 33, "value": item} for item in reversed(proxy)]
+    attributes = [{"type": 33, "value": item} for item in proxy]
     if not allowed:
         attributes.append({"type": 101, "value": CAUSES[state["reason"]]})
     digest = hashlib.sha256(
